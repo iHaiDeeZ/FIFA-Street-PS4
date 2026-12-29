@@ -1,0 +1,60 @@
+--- a/src/codegen/phase_gapfill.cpp
++++ b/src/codegen/phase_gapfill.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "ppc/instruction.h"
+ 
++#include <algorithm>
+ #include <unordered_set>
+ 
+ #include <rex/codegen/phases.h>
+@@ -180,28 +181,32 @@
+   auto& graph = ctx.graph;
+   std::vector<uint32_t> toRemove;
+ 
++  // Look up the gap fills in each function's range, not every function for each gap fill: that is quadratic, and a
++  // module with tens of thousands of functions (FIFA Street's game DLL) did not finish in ten minutes.
++  std::vector<uint32_t> gapFills;
+   for (const auto& [addr, node] : graph.functions()) {
+-    if (node->authority() != FunctionAuthority::GAP_FILL)
+-      continue;
++    if (node->authority() == FunctionAuthority::GAP_FILL)
++      gapFills.push_back(addr);
++  }
++  std::sort(gapFills.begin(), gapFills.end());
+ 
+-    for (const auto& [otherAddr, otherNode] : graph.functions()) {
+-      if (otherAddr == addr)
+-        continue;
+-      if (!otherNode->containsAddress(addr))
++  std::unordered_set<uint32_t> absorbed;
++  for (const auto& [otherAddr, otherNode] : graph.functions()) {
++    const bool otherIsGapFill = otherNode->authority() == FunctionAuthority::GAP_FILL;
++    const uint32_t rangeEnd = otherNode->base() + otherNode->size();
++    for (auto it = std::lower_bound(gapFills.begin(), gapFills.end(), otherNode->base());
++         it != gapFills.end() && *it < rangeEnd; ++it) {
++      // Absorbed by a higher authority, or by another GAP_FILL with a lower address (that one survives).
++      if (*it == otherAddr || (otherIsGapFill && otherAddr >= *it))
+         continue;
+-
+-      // This GAP_FILL is inside another function's blocks
+-      if (otherNode->authority() != FunctionAuthority::GAP_FILL) {
+-        // Absorbed by higher authority - remove
+-        toRemove.push_back(addr);
+-        break;
+-      } else if (otherAddr < addr) {
+-        // Both GAP_FILL, other has lower address - it survives
+-        toRemove.push_back(addr);
+-        break;
+-      }
++      if (otherNode->containsAddress(*it))
++        absorbed.insert(*it);
+     }
+   }
++  for (const auto& [addr, node] : graph.functions()) {
++    if (absorbed.contains(addr))
++      toRemove.push_back(addr);
++  }
+ 
+   for (uint32_t addr : toRemove) {
+     graph.removeFunction(addr);

@@ -1,0 +1,18 @@
+--- a/src/codegen/project_recompiler.cpp
++++ b/src/codegen/project_recompiler.cpp
+@@ -341,6 +341,15 @@
+   for (size_t i = 0; i < dllModules.size(); ++i) {
+     auto& userMod = dllModules[i];
+     auto bv = BinaryView::fromModule(*userMod->xex_module());
++    // Local tool only: each DLL's image next to the entrypoint's, named after its target.
++    if (const char* dump = std::getenv("REX_DUMP_IMAGE")) {
++      const auto* p = runtime->memory()->TranslateVirtual<const uint8_t*>(bv.baseAddress());
++      const std::string dll_dump = std::string(dump) + "." + targeted[i + 1].targetName;
++      if (FILE* f = std::fopen(dll_dump.c_str(), "wb")) {
++        std::fwrite(p, 1, bv.imageSize(), f);
++        std::fclose(f);
++      }
++    }
+ 
+     auto dll_display = make_display_name(targeted[i + 1].config.filePath);
+     RecompilerConfig cfg = std::move(targeted[i + 1].config);

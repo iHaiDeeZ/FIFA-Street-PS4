@@ -1,0 +1,145 @@
+--- a/src/audio/ps4/ps4_audio_system.cpp
++++ b/src/audio/ps4/ps4_audio_system.cpp
+@@ -48,6 +48,21 @@
+ void FollowServicePriority(int32_t* applied);  // xthread.cpp (mp3-ps4 v00.33)
+ }  // namespace rex::system
+ 
++// fifa-ps4 (v00.03): what the output did since the last call: blocks played, blocks without sound because the game's was
++// not there yet, and the fewest blocks that were waiting. The app logs it.
++namespace rex::audio {
++struct OutputStats {
++  uint32_t blocks, missing, lowest_queue;
++};
++namespace {
++std::atomic<uint32_t> stat_blocks{0}, stat_missing{0}, stat_lowest{UINT32_MAX};
++}  // namespace
++OutputStats TakeOutputStats() {
++  const uint32_t lowest = stat_lowest.exchange(UINT32_MAX);
++  return {stat_blocks.exchange(0), stat_missing.exchange(0), lowest == UINT32_MAX ? 0 : lowest};
++}
++}  // namespace rex::audio
++
+ namespace rex::audio::ps4 {
+ 
+ namespace {
+@@ -209,7 +224,10 @@
+         const size_t queued = driver->QueuedFrames();
+         if (queued < target) driver->RequestFrame();
+         if (queued < kMinQueuedFrames) driver->RequestFrame();
+-        driver->MixFrameInto(mix.data(), fold, gain);
++        const bool had_sound = driver->MixFrameInto(mix.data(), fold, gain);
++        stat_blocks.fetch_add(1, std::memory_order_relaxed);
++        if (!had_sound) stat_missing.fetch_add(1, std::memory_order_relaxed);
++        if (queued < stat_lowest.load(std::memory_order_relaxed)) stat_lowest.store(uint32_t(queued), std::memory_order_relaxed);
+       }
+     }
+     if (REXCVAR_GET(audio_mute)) {
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -304,13 +304,20 @@
+   return X_STATUS_SUCCESS;
+ }
+ 
++namespace {
++// fifa-ps4 (v00.03): the increment the game set, as the kernel reports it: 16 / -16 for any that reached the end of
++// the scale. This was the host thread's priority, on the PS4 a number like 700. FIFA Street raises a thread for a
++// moment and then gives back what it read here: from the first time on, its background threads ran above its sound.
++int32_t BasePriorityIncrement(const XThread& thread) { return std::clamp<int32_t>(thread.priority(), -16, 16); }
++}  // namespace
++
+ u32 KeQueryBasePriorityThread_entry(mapped_void thread_ptr) {
+   REXKRNL_IMPORT_TRACE("KeQueryBasePriorityThread", "thread={:#x}", thread_ptr.guest_address());
+   int32_t priority = 0;
+ 
+   auto thread = XObject::GetNativeObject<XThread>(REX_KERNEL_STATE(), thread_ptr);
+   if (thread) {
+-    priority = thread->QueryPriority();
++    priority = BasePriorityIncrement(*thread);
+   }
+ 
+   REXKRNL_IMPORT_RESULT("KeQueryBasePriorityThread", "{}", priority);
+@@ -324,7 +331,7 @@
+   auto thread = XObject::GetNativeObject<XThread>(REX_KERNEL_STATE(), thread_ptr);
+ 
+   if (thread) {
+-    prev_priority = thread->QueryPriority();
++    prev_priority = BasePriorityIncrement(*thread);
+     thread->SetPriority(increment);
+   }
+   REXKRNL_IMPORT_RESULT("KeSetBasePriorityThread", "prev_priority={}", prev_priority);
+--- a/src/system/xthread.cpp
++++ b/src/system/xthread.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cstring>
+@@ -1001,14 +1002,12 @@
+ #endif
+ 
+   int32_t target_priority = 0;
+-  if (increment > 0x22) {
++  // fifa-ps4 (v00.03): 16 and more is the top of the scale on the Xbox 360 (time critical), -16 and less its end.
++  // XAudio's two threads ask for 16; at the level of the other threads they came too late in a match, which was heard.
++  if (increment >= 16) {
+     target_priority = rex::thread::ThreadPriority::kHighest;
+-  } else if (increment > 0x11) {
+-    target_priority = rex::thread::ThreadPriority::kAboveNormal;
+-  } else if (increment < -0x22) {
++  } else if (increment <= -16) {
+     target_priority = rex::thread::ThreadPriority::kLowest;
+-  } else if (increment < -0x11) {
+-    target_priority = rex::thread::ThreadPriority::kBelowNormal;
+   } else {
+     target_priority = rex::thread::ThreadPriority::kNormal;
+   }
+@@ -1059,6 +1058,32 @@
+ // a core less busy. The guest still sees its hardware thread's number. With the 360's layout (ps4_game_cores 6) the
+ // game's audio thread (83 % of a core in fights) shared core 5 with another busy game thread while cores 1-4 ran at
+ // 13-27 %.
++// fifa-ps4 (v00.03): time in which a thread sleeps where the game means to keep its core (its frame limiter). It counts
++// as load below, so that no other busy thread is put on that core.
++namespace {
++struct PacedSleep {
++  std::atomic<uint32_t> id{0};
++  std::atomic<uint64_t> ns{0};
++};
++std::array<PacedSleep, 8> paced_sleeps;
++uint64_t PacedSleepNs(uint32_t id) {
++  for (const PacedSleep& slot : paced_sleeps) {
++    if (slot.id.load(std::memory_order_relaxed) == id) return slot.ns.load(std::memory_order_relaxed);
++  }
++  return 0;
++}
++}  // namespace
++void AddPacedSleep(uint64_t ns) {  // the calling thread's
++  const uint32_t id = XThread::GetCurrentThreadId();
++  for (PacedSleep& slot : paced_sleeps) {
++    uint32_t owner = 0;
++    if (slot.id.compare_exchange_strong(owner, id) || owner == id) {
++      slot.ns.fetch_add(ns, std::memory_order_relaxed);
++      return;
++    }
++  }
++}
++
+ void BalanceGameCores() {
+   using Clock = std::chrono::steady_clock;
+   static Clock::time_point last{};
+@@ -1099,7 +1124,12 @@
+         continue;
+       }
+       const uint32_t id = thread->thread_id();
+-      const uint64_t ns = rex::thread::ThreadCpuTimeNs(thread->thread());
++      // fifa-ps4 (v00.03): the list has an entry for every handle. FIFA Street holds a second handle to its main thread,
++      // which was counted twice: moved to another core at every pass, with the core it left taken for full.
++      if (cpu_now.count(id)) {
++        continue;
++      }
++      const uint64_t ns = rex::thread::ThreadCpuTimeNs(thread->thread()) + PacedSleepNs(id);
+       cpu_now[id] = ns;
+       uint32_t load = 0;
+       if (auto it = last_cpu_ns.find(id); elapsed_ns && it != last_cpu_ns.end() && it->second && ns >= it->second) {

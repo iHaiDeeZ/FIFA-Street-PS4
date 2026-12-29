@@ -1,0 +1,20 @@
+# Only what the build needs is in the repository (an allow-list). Your disc and game files, the packages you build
+# (out/: they hold code made from your game), the generated code, logs, clips and your own cover (art/) stay out.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/CREDITS.md
+!/LICENSE
+!/docs/
+!/patches/
+!/ps4/
+!/tools/
+__pycache__/
+*.pkg
+*.iso
+*.xex
+*.dll
+*.big
+*.zip
+*.log

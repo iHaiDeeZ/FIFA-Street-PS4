@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+*.ttf binary
+# (the patches carry upstream's lines as they are)
+*.patch -text

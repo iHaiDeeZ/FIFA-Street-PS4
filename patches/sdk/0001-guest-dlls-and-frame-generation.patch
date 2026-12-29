@@ -1,0 +1,503 @@
+diff -ru a/include/rex/platform/dynlib.h b/include/rex/platform/dynlib.h
+--- a/include/rex/platform/dynlib.h	2026-12-26 16:28:42.369095509 +0300
++++ b/include/rex/platform/dynlib.h	2026-12-26 16:28:42.369951858 +0300
+@@ -46,7 +46,7 @@
+   void* handle_ = nullptr;
+ };
+ 
+-#if REX_PLATFORM_SWITCH
++#if REX_PLATFORM_SWITCH || REX_PLATFORM_PS4
+ // A library linked into the NRO in place of a shared library (a recompiled guest DLL, see
+ // rexglue_switch_link_module in rexglue_switch.cmake). Once registered, DynamicLibrary::Load
+ // finds it by name and GetRawSymbol returns the addresses given here. Registration runs from
+diff -ru a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+--- a/include/rex/system/xmemory.h	2026-12-26 16:28:42.375678152 +0300
++++ b/include/rex/system/xmemory.h	2026-12-26 16:28:42.376485883 +0300
+@@ -549,6 +549,12 @@
+   //==========================================================================
+   // Recompiled Code Function Table API
+   //==========================================================================
++  // A dispatch table address other than IMAGE_BASE + IMAGE_SIZE for the module whose code starts at
++  // code_base: for a module whose table would cover the next module's image. The module's
++  // REX_LOOKUP_FUNC must use the same address. Before the module's InitializeFunctionTable.
++  static void SetFunctionTableBase(uint32_t code_base, uint32_t table_base);
++  static uint32_t FunctionTableBase(uint32_t code_base, uint32_t image_base, uint32_t image_size);
++
+   // Per-module function dispatch table at IMAGE_BASE + IMAGE_SIZE, indexed by
+   // (guest_addr - code_base) * 2. Internally locked: callers may invoke from
+   // any thread.
+diff -ru a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
+--- a/include/rex/ui/vulkan/device.h	2026-12-26 16:28:42.383278993 +0300
++++ b/include/rex/ui/vulkan/device.h	2026-12-26 16:28:42.384100339 +0300
+@@ -110,6 +110,7 @@
+     bool shaderCullDistance = false;
+     bool sparseBinding = false;
+     bool sparseResidencyBuffer = false;
++    bool shaderStorageImageWriteWithoutFormat = false;
+ 
+     // VK_KHR_sampler_mirror_clamp_to_edge (#15, promoted to 1.2)
+ 
+diff -ru a/include/rex/ui/vulkan/functions/device_1_0.inc b/include/rex/ui/vulkan/functions/device_1_0.inc
+--- a/include/rex/ui/vulkan/functions/device_1_0.inc	2026-12-26 16:28:42.390259590 +0300
++++ b/include/rex/ui/vulkan/functions/device_1_0.inc	2026-12-26 16:28:42.391171021 +0300
+@@ -12,11 +12,13 @@
+ XE_UI_VULKAN_FUNCTION(vkCmdBindVertexBuffers)
+ XE_UI_VULKAN_FUNCTION(vkCmdClearAttachments)
+ XE_UI_VULKAN_FUNCTION(vkCmdClearColorImage)
++XE_UI_VULKAN_FUNCTION(vkCmdCopyImage)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyBuffer)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyBufferToImage)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyImageToBuffer)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyQueryPoolResults)
+ XE_UI_VULKAN_FUNCTION(vkCmdDispatch)
++XE_UI_VULKAN_FUNCTION(vkCmdFillBuffer)
+ XE_UI_VULKAN_FUNCTION(vkCmdDraw)
+ XE_UI_VULKAN_FUNCTION(vkCmdDrawIndexed)
+ XE_UI_VULKAN_FUNCTION(vkCmdEndRenderPass)
+@@ -32,6 +34,7 @@
+ XE_UI_VULKAN_FUNCTION(vkCmdSetStencilReference)
+ XE_UI_VULKAN_FUNCTION(vkCmdSetStencilWriteMask)
+ XE_UI_VULKAN_FUNCTION(vkCmdSetViewport)
++XE_UI_VULKAN_FUNCTION(vkCmdWriteTimestamp)
+ XE_UI_VULKAN_FUNCTION(vkCreateBuffer)
+ XE_UI_VULKAN_FUNCTION(vkCreateBufferView)
+ XE_UI_VULKAN_FUNCTION(vkCreateCommandPool)
+@@ -72,6 +75,7 @@
+ XE_UI_VULKAN_FUNCTION(vkGetDeviceQueue)
+ XE_UI_VULKAN_FUNCTION(vkGetFenceStatus)
+ XE_UI_VULKAN_FUNCTION(vkGetImageMemoryRequirements)
++XE_UI_VULKAN_FUNCTION(vkGetQueryPoolResults)
+ XE_UI_VULKAN_FUNCTION(vkInvalidateMappedMemoryRanges)
+ XE_UI_VULKAN_FUNCTION(vkMapMemory)
+ XE_UI_VULKAN_FUNCTION(vkResetCommandPool)
+diff -ru a/include/rex/ui/vulkan/presenter.h b/include/rex/ui/vulkan/presenter.h
+--- a/include/rex/ui/vulkan/presenter.h	2026-12-26 16:28:42.396864015 +0300
++++ b/include/rex/ui/vulkan/presenter.h	2026-12-26 16:28:42.397836741 +0300
+@@ -60,6 +60,8 @@
+   VkFormat render_pass_format_;
+ };
+ 
++class FrameInterpolator;
++
+ class VulkanPresenter final : public Presenter {
+  public:
+   // Maximum number of different guest output image versions still potentially
+@@ -165,6 +167,13 @@
+   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
+ 
+  private:
++  // Frame generation (frame_interpolation.h): a new game frame is painted and presented twice, the
++  // frame generated between it and the one before it first.
++  enum class PaintStep {
++    kNewest,              // the newest guest output, or the frame generated before it
++    kRealAfterGenerated,  // the guest output held back by the kNewest before
++  };
++  PaintResult PaintAndPresentStep(bool execute_ui_drawers, PaintStep step, bool& generated_out);
+   // Usable for both the guest output image itself and for intermediate images.
+   class GuestOutputImage {
+    public:
+@@ -326,11 +335,14 @@
+       VkFormat swapchain_format = VK_FORMAT_UNDEFINED;
+     };
+ 
++    // The mailbox's images and the generated frame.
++    static constexpr uint32_t kGuestOutputPaintRefCount = uint32_t(kGuestOutputMailboxSize) + 1;
++
+     enum GuestOutputDescriptorSet : uint32_t {
+       kGuestOutputDescriptorSetGuestOutput0Sampled,
+ 
+       kGuestOutputDescriptorSetIntermediate0Sampled =
+-          kGuestOutputDescriptorSetGuestOutput0Sampled + kGuestOutputMailboxSize,
++          kGuestOutputDescriptorSetGuestOutput0Sampled + kGuestOutputPaintRefCount,
+ 
+       kGuestOutputDescriptorSetCount =
+           kGuestOutputDescriptorSetIntermediate0Sampled + kMaxGuestOutputPaintEffects - 1,
+@@ -399,7 +411,7 @@
+     // the reference is not in this array yet, the most outdated reference, if
+     // needed, is replaced with the new one, awaiting the usage completion of
+     // the last paint usage.
+-    std::array<std::pair<uint64_t, std::shared_ptr<GuestOutputImage>>, kGuestOutputMailboxSize>
++    std::array<std::pair<uint64_t, std::shared_ptr<GuestOutputImage>>, kGuestOutputPaintRefCount>
+         guest_output_image_paint_refs;
+     // The latest submission index at which any guest output image was drawn.
+     uint64_t guest_output_image_paint_last_submission = 0;
+@@ -505,6 +517,16 @@
+   // well as by presenter initialization and shutdown.
+   PaintContext paint_context_;
+ 
++  // Frame generation, accessible like paint_context_.
++  std::shared_ptr<FrameInterpolator> frame_interpolator_;  // (one owner; the type is incomplete here)
++  std::shared_ptr<GuestOutputImage> generated_frame_;
++  uint32_t last_painted_mailbox_index_ = UINT32_MAX;
++  // The real frame to paint after its generated one.
++  std::shared_ptr<GuestOutputImage> held_frame_;
++  GuestOutputProperties held_frame_properties_;
++  GuestOutputPaintConfig held_frame_paint_config_;
++  uint64_t acquire_wait_ns_ = 0;
++
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+   void* temporal_upscaler_context_ = nullptr;
+   uint32_t temporal_upscaler_max_render_width_ = 0;
+diff -ru a/src/core/dynlib_ps4.cpp b/src/core/dynlib_ps4.cpp
+--- a/src/core/dynlib_ps4.cpp	2026-12-26 16:28:42.404050935 +0300
++++ b/src/core/dynlib_ps4.cpp	2026-12-26 16:28:42.404891382 +0300
+@@ -3,10 +3,16 @@
+  * @brief       rex::platform::DynamicLibrary on the PS4: everything is linked into the eboot
+  *
+  * Homebrew has no dlopen for its own libraries (sceKernelLoadStartModule takes signed .sprx
+- * modules only), and the PS4 build links the GPU back end and the runtime statically, so every
+- * Load fails cleanly and callers take their built-in path.
++ * modules only), and the PS4 build links the GPU back end and the runtime statically. Load finds
++ * only the libraries given to RegisterStaticLibrary: the recompiled guest DLLs, whose two entry
++ * points the kernel's module loader asks for (kernel_state.cpp). Every other Load fails cleanly
++ * and callers take their built-in path. The same registry as dynlib_switch.cpp.
+  */
+ 
++#include <cstring>
++#include <string>
++#include <vector>
++
+ #include <rex/platform.h>
+ #include <rex/platform/dynlib.h>
+ 
+@@ -14,6 +20,26 @@
+ 
+ namespace rex::platform {
+ 
++namespace {
++
++struct StaticLibrary {
++  const char* name;
++  const StaticLibrarySymbol* symbols;
++  size_t count;
++};
++
++// Function-local: registration may run from other files' static constructors.
++std::vector<StaticLibrary>& StaticLibraries() {
++  static std::vector<StaticLibrary> libraries;
++  return libraries;
++}
++
++}  // namespace
++
++void RegisterStaticLibrary(const char* name, const StaticLibrarySymbol* symbols, size_t count) {
++  StaticLibraries().push_back({name, symbols, count});
++}
++
+ DynamicLibrary::~DynamicLibrary() { Close(); }
+ 
+ DynamicLibrary::DynamicLibrary(DynamicLibrary&& other) noexcept : handle_(other.handle_) {
+@@ -30,16 +56,34 @@
+ }
+ 
+ bool DynamicLibrary::Load(const std::filesystem::path& path, SymbolResolution mode) {
+-  (void)path;
+   (void)mode;
+   Close();
++  // Matched by stem, without a "lib" prefix.
++  std::string stem = path.stem().string();
++  if (stem.rfind("lib", 0) == 0) {
++    stem.erase(0, 3);
++  }
++  for (auto& library : StaticLibraries()) {
++    if (stem == library.name) {
++      handle_ = &library;
++      return true;
++    }
++  }
+   return false;
+ }
+ 
+ void DynamicLibrary::Close() { handle_ = nullptr; }
+ 
+ void* DynamicLibrary::GetRawSymbol(const char* name) const {
+-  (void)name;
++  auto* library = static_cast<const StaticLibrary*>(handle_);
++  if (!library) {
++    return nullptr;
++  }
++  for (size_t i = 0; i < library->count; ++i) {
++    if (std::strcmp(library->symbols[i].name, name) == 0) {
++      return library->symbols[i].address;
++    }
++  }
+   return nullptr;
+ }
+ 
+diff -ru a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
+--- a/src/system/function_dispatcher.cpp	2026-12-26 16:28:42.417119669 +0300
++++ b/src/system/function_dispatcher.cpp	2026-12-26 16:28:42.417917652 +0300
+@@ -201,15 +201,30 @@
+     return false;
+   }
+ 
+-  uint32_t new_table_end = image_base + image_size + (code_size + kThunkReserveSize) * 2;
++  uint32_t new_table_base = memory::Memory::FunctionTableBase(code_base, image_base, image_size);
++  uint32_t new_table_end = new_table_base + (code_size + kThunkReserveSize) * 2;
+   uint32_t new_code_end = code_base + code_size + kThunkReserveSize;
+   for (const auto& existing : module_tables_) {
++    uint32_t existing_table_base = memory::Memory::FunctionTableBase(
++        existing.code_base, existing.image_base, existing.image_size);
+     uint32_t existing_table_end =
+-        existing.image_base + existing.image_size + (existing.code_size + kThunkReserveSize) * 2;
++        existing_table_base + (existing.code_size + kThunkReserveSize) * 2;
+     uint32_t existing_code_end = existing.code_base + existing.code_size + kThunkReserveSize;
+-    if (image_base < existing_table_end && new_table_end > existing.image_base) {
+-      REXLOG_ERROR("Module image range [{:08X}, {:08X}) overlaps existing [{:08X}, {:08X})",
+-                   image_base, new_table_end, existing.image_base, existing_table_end);
++    // The image and the dispatch table are apart when the table was moved: each against each.
++    const auto overlaps = [](uint32_t a, uint32_t a_end, uint32_t b, uint32_t b_end) {
++      return a < b_end && a_end > b;
++    };
++    uint32_t new_image_end = image_base + image_size;
++    uint32_t existing_image_end = existing.image_base + existing.image_size;
++    if (overlaps(image_base, new_image_end, existing.image_base, existing_image_end) ||
++        overlaps(image_base, new_image_end, existing_table_base, existing_table_end) ||
++        overlaps(new_table_base, new_table_end, existing.image_base, existing_image_end) ||
++        overlaps(new_table_base, new_table_end, existing_table_base, existing_table_end)) {
++      REXLOG_ERROR(
++          "Module image [{:08X}, {:08X}) or table [{:08X}, {:08X}) overlaps existing image "
++          "[{:08X}, {:08X}) or table [{:08X}, {:08X})",
++          image_base, new_image_end, new_table_base, new_table_end, existing.image_base,
++          existing_image_end, existing_table_base, existing_table_end);
+       return false;
+     }
+     if (code_base < existing_code_end && new_code_end > existing.code_base) {
+diff -ru a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
+--- a/src/system/kernel_state.cpp	2026-12-26 16:28:42.410756797 +0300
++++ b/src/system/kernel_state.cpp	2026-12-26 16:28:42.411680431 +0300
+@@ -946,6 +946,26 @@
+     if (info.guest_path == normalized)
+       return info;
+   }
++  // The same module through another path (a game that mounts its own device, or builds the path
++  // itself): the file's name decides when only one module has it. The caller compares the image's
++  // layout with the loaded file's before it uses the code.
++  const auto file_name = [](std::string_view path) {
++    const size_t slash = path.find_last_of("/\\:");
++    return slash == std::string_view::npos ? path : path.substr(slash + 1);
++  };
++  const RecompiledModuleInfo* match = nullptr;
++  for (const auto& info : recompiled_modules_) {
++    if (file_name(info.guest_path) != file_name(normalized))
++      continue;
++    if (match)
++      return std::nullopt;
++    match = &info;
++  }
++  if (match) {
++    REXSYS_WARN("Recompiled module '{}' matched by its file name (asked for as '{}')", match->guest_path,
++                guest_path);
++    return *match;
++  }
+   return std::nullopt;
+ }
+ 
+diff -ru a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+--- a/src/system/xmemory.cpp	2026-12-26 16:28:42.423798191 +0300
++++ b/src/system/xmemory.cpp	2026-12-26 16:28:42.424636719 +0300
+@@ -861,10 +861,31 @@
+ // Recompiled Code Function Table
+ //=============================================================================
+ 
++namespace {
++struct FunctionTableOverride {
++  uint32_t code_base;
++  uint32_t table_base;
++};
++std::vector<FunctionTableOverride> function_table_overrides;
++}  // namespace
++
++void Memory::SetFunctionTableBase(uint32_t code_base, uint32_t table_base) {
++  function_table_overrides.push_back({code_base, table_base});
++}
++
++uint32_t Memory::FunctionTableBase(uint32_t code_base, uint32_t image_base, uint32_t image_size) {
++  for (const auto& entry : function_table_overrides) {
++    if (entry.code_base == code_base) {
++      return entry.table_base;
++    }
++  }
++  return image_base + image_size;
++}
++
+ bool Memory::InitializeFunctionTable(uint32_t code_base, uint32_t code_size, uint32_t image_base,
+                                      uint32_t image_size) {
+   constexpr uint32_t kThunkReserveSize = runtime::FunctionDispatcher::kThunkReserveSize;
+-  uint32_t table_base = image_base + image_size;
++  uint32_t table_base = FunctionTableBase(code_base, image_base, image_size);
+   uint32_t table_size = (code_size + kThunkReserveSize) * 2;
+ 
+   REXSYS_DEBUG(
+diff -ru a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+--- a/src/ui/CMakeLists.txt	2026-12-26 16:28:42.430615817 +0300
++++ b/src/ui/CMakeLists.txt	2026-12-26 16:28:42.431508113 +0300
+@@ -57,6 +57,7 @@
+     vulkan/single_layout_descriptor_set_pool.cpp
+     vulkan/spirv_tools_context.cpp
+     vulkan/ui_samplers.cpp
++    vulkan/frame_interpolation.cpp
+     vulkan/vulkan_device.cpp
+     vulkan/vulkan_immediate_drawer.cpp
+     vulkan/vulkan_instance.cpp
+diff -ru a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+--- a/src/ui/vulkan/vulkan_device.cpp	2026-12-26 16:28:42.437116572 +0300
++++ b/src/ui/vulkan/vulkan_device.cpp	2026-12-26 16:28:42.437961363 +0300
+@@ -643,6 +643,7 @@
+     XE_UI_VULKAN_FEATURE(shaderCullDistance)
+     XE_UI_VULKAN_FEATURE(sparseBinding)
+     XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)
++    XE_UI_VULKAN_FEATURE(shaderStorageImageWriteWithoutFormat)
+   }
+ 
+   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+diff -ru a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+--- a/src/ui/vulkan/vulkan_presenter.cpp	2026-12-26 16:28:42.443720585 +0300
++++ b/src/ui/vulkan/vulkan_presenter.cpp	2026-12-26 16:28:42.444635445 +0300
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cmath>
+@@ -33,6 +34,8 @@
+ #include <ffx_api/vk/ffx_api_vk.h>
+ #endif
+ 
++#include "frame_interpolation.h"
++
+ #if REX_PLATFORM_ANDROID
+ #include <rex/ui/surface_android.h>
+ #endif
+@@ -1555,6 +1558,33 @@
+ }
+ 
+ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
++  static_assert(FrameInterpolator::kSlots == PaintContext::kSubmissionCount);
++  bool generated = false;
++  acquire_wait_ns_ = 0;
++  const PaintResult result = PaintAndPresentStep(execute_ui_drawers, PaintStep::kNewest, generated);
++  if (!generated) {
++    return result;
++  }
++  if (result != PaintResult::kPresented && result != PaintResult::kPresentedSuboptimal) {
++    held_frame_.reset();
++    return result;
++  }
++  // The display shows one frame at each vertical blank: the real one follows a refresh later.
++  bool unused = false;
++  const PaintResult real_result =
++      PaintAndPresentStep(execute_ui_drawers, PaintStep::kRealAfterGenerated, unused);
++  held_frame_.reset();
++  frame_interpolator_->FramePresentedTwice(acquire_wait_ns_);
++  return real_result;
++}
++
++Presenter::PaintResult VulkanPresenter::PaintAndPresentStep(bool execute_ui_drawers, PaintStep step,
++                                                            bool& generated_out) {
++  const auto now_ns = [] {
++    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count());
++  };
+   // Begin the submission in place of the one not currently potentially used on
+   // the GPU.
+   uint64_t current_paint_submission_index =
+@@ -1595,9 +1625,11 @@
+ 
+   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
+   uint32_t swapchain_image_index;
++  const uint64_t acquire_start_ns = now_ns();
+   VkResult acquire_result =
+       dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
+                                 VK_NULL_HANDLE, &swapchain_image_index);
++  acquire_wait_ns_ += now_ns() - acquire_start_ns;
+   switch (acquire_result) {
+     case VK_SUCCESS:
+     case VK_SUBOPTIMAL_KHR:
+@@ -1657,7 +1689,14 @@
+   GuestOutputProperties guest_output_properties;
+   GuestOutputPaintConfig guest_output_paint_config;
+   std::shared_ptr<GuestOutputImage> guest_output_image;
+-  {
++  bool guest_output_is_new = false;
++  if (step == PaintStep::kRealAfterGenerated) {
++    // Not consumed again: the game may have delivered the next frame already, and the held one is
++    // still the acquired image of the mailbox, which the game does not write to.
++    guest_output_properties = held_frame_properties_;
++    guest_output_paint_config = held_frame_paint_config_;
++    guest_output_image = held_frame_;
++  } else {
+     uint32_t guest_output_mailbox_index;
+     std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
+         guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
+@@ -1665,12 +1704,67 @@
+       assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
+       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+     }
++    // The game never writes to the acquired image, so another index is another frame.
++    guest_output_is_new = guest_output_mailbox_index != last_painted_mailbox_index_;
++    last_painted_mailbox_index_ = guest_output_mailbox_index;
+     // Incremented the reference count of the guest output image - safe to leave
+     // the consumer critical section now as everything here either will be using
+     // the new reference or is exclusively owned by main target painting (and
+     // multiple threads can't paint the main target at the same time).
+   }
+ 
++  if (guest_output_image && guest_output_is_new) {
++    if (!frame_interpolator_) {
++      frame_interpolator_ = std::make_shared<FrameInterpolator>(vulkan_device_);
++    }
++    const uint64_t frame_ns = now_ns();
++    if (frame_interpolator_->FrameArrived(frame_ns)) {
++      const VkExtent2D frame_extent = guest_output_image->extent();
++      if (frame_interpolator_->NeedsImages(frame_extent.width, frame_extent.height)) {
++        paint_context_.submission_tracker.AwaitAllSubmissionsCompletion();
++      }
++      if (!generated_frame_ || generated_frame_->extent().width != frame_extent.width ||
++          generated_frame_->extent().height != frame_extent.height) {
++        // The paint references keep the old one while the GPU may use it.
++        generated_frame_ = GuestOutputImage::Create(vulkan_device_, frame_extent.width, frame_extent.height);
++      }
++      const auto generated_frame_barrier = [&](VkImageLayout old_layout, VkImageLayout new_layout,
++                                               VkPipelineStageFlags src_stage, VkAccessFlags src_access,
++                                               VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
++        VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++        barrier.srcAccessMask = src_access;
++        barrier.dstAccessMask = dst_access;
++        barrier.oldLayout = old_layout;
++        barrier.newLayout = new_layout;
++        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        barrier.image = generated_frame_->image();
++        barrier.subresourceRange = util::InitializeSubresourceRange();
++        dfn.vkCmdPipelineBarrier(draw_command_buffer, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1,
++                                 &barrier);
++      };
++      if (generated_frame_) {
++        // After the paint of the generated frame before; its contents are not needed.
++        generated_frame_barrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kGuestOutputInternalStageMask, 0,
++                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
++      }
++      const bool generated = frame_interpolator_->Record(
++          draw_command_buffer, uint32_t(current_paint_submission_index % paint_submission_count),
++          guest_output_image->image(), frame_extent.width, frame_extent.height,
++          generated_frame_ ? generated_frame_->view() : VK_NULL_HANDLE, frame_ns);
++      if (generated) {
++        generated_frame_barrier(VK_IMAGE_LAYOUT_GENERAL, kGuestOutputInternalLayout,
++                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
++                                kGuestOutputInternalStageMask, kGuestOutputInternalAccessMask);
++        held_frame_ = guest_output_image;
++        held_frame_properties_ = guest_output_properties;
++        held_frame_paint_config_ = guest_output_paint_config;
++        guest_output_image = generated_frame_;
++        generated_out = true;
++      }
++    }
++  }
++
+   if (guest_output_image) {
+     VkExtent2D max_framebuffer_extent =
+         util::GetMax2DFramebufferExtent(vulkan_device_->properties());

@@ -1,0 +1,41 @@
+diff -ru a/include/rex/codegen/function_graph.h b/include/rex/codegen/function_graph.h
+--- a/include/rex/codegen/function_graph.h	2026-12-26 16:05:05.068263423 +0300
++++ b/include/rex/codegen/function_graph.h	2026-12-26 16:05:05.094752286 +0300
+@@ -198,6 +198,9 @@
+   std::unordered_map<uint32_t, bool> functionHasXrefs_;  // entry -> hasXrefs
+   std::vector<std::pair<uint32_t, uint32_t>> chunks_;    // base, size pairs
+   MemoryReader memoryReader_;
++  // Jump target -> functions that recorded an unresolved jump to it. Entries may be stale (the jump was resolved or the
++  // function replaced since): FunctionNode::tryResolveAgainst checks the function's own list.
++  std::unordered_map<uint32_t, std::vector<uint32_t>> unresolvedJumpSources_;
+ 
+   // Notify all PENDING functions that a new function was added
+   void notifyFunctionAdded(FunctionNode* newFunction);
+diff -ru a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+--- a/src/codegen/function_graph.cpp	2026-12-26 16:05:05.066823829 +0300
++++ b/src/codegen/function_graph.cpp	2026-12-26 16:05:05.093953560 +0300
+@@ -963,6 +963,7 @@
+ 
+   // Not resolvable yet - add as unresolved
+   node->addUnresolvedJump(site, target, isCall, conditional);
++  unresolvedJumpSources_[target].push_back(entry);
+   REXCODEGEN_TRACE("FunctionGraph: added unresolved {} 0x{:08X}->0x{:08X} to function 0x{:08X}",
+                    isCall ? "call" : "jump", site, target, entry);
+ }
+@@ -1284,8 +1285,14 @@
+ }
+ 
+ void FunctionGraph::notifyFunctionAdded(FunctionNode* newFunction) {
+-  for (auto& [base, node] : functions_) {
+-    if (node.get() != newFunction && node->isPending()) {
++  // Only functions with an unresolved jump to the new entry point change; going through all of them for each new
++  // function is quadratic.
++  auto sources = unresolvedJumpSources_.find(newFunction->base());
++  if (sources == unresolvedJumpSources_.end())
++    return;
++  for (uint32_t entry : sources->second) {
++    FunctionNode* node = getFunction(entry);
++    if (node && node != newFunction && node->isPending()) {
+       node->tryResolveAgainst(newFunction);
+     }
+   }

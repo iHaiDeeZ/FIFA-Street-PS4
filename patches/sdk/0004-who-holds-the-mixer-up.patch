@@ -1,0 +1,61 @@
+diff -ru a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp	2026-12-26 22:21:04.432239361 +0300
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp	2026-12-26 22:21:04.458556514 +0300
+@@ -13,7 +13,10 @@
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <mutex>
+ #include <string>
++#include <utility>
+ 
+ #include <rex/chrono/chrono_steady_cast.h>
+ #include <rex/kernel/xboxkrnl/private.h>
+@@ -389,6 +392,38 @@
+ #endif
+ }
+ 
++// fifa-ps4 (v00.06): how long the thread that asked for it waited for critical sections, and who held the one it waited
++// for longest (a thread ID).
++struct CriticalSectionWaits {
++  uint32_t longest_us, owner, total_us, over_5ms;
++};
++static thread_local bool cs_waits_watched = false;
++static std::mutex cs_waits_mutex;
++static CriticalSectionWaits cs_waits{};
++void WatchCriticalSectionWaits() { cs_waits_watched = true; }
++CriticalSectionWaits TakeCriticalSectionWaits() {
++  std::lock_guard<std::mutex> lock(cs_waits_mutex);
++  return std::exchange(cs_waits, {});
++}
++struct CriticalSectionWatch {
++  explicit CriticalSectionWatch(uint32_t owner) {
++    if (!cs_waits_watched) return;
++    start = std::chrono::steady_clock::now();
++    if (owner) owner_id = REX_KERNEL_MEMORY()->TranslateVirtual<X_KTHREAD*>(owner)->thread_id;
++  }
++  ~CriticalSectionWatch() {
++    if (!cs_waits_watched) return;
++    const uint32_t us = uint32_t(
++        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
++    std::lock_guard<std::mutex> lock(cs_waits_mutex);
++    cs_waits.total_us += us;
++    cs_waits.over_5ms += us > 5000;
++    if (us > cs_waits.longest_us) cs_waits.longest_us = us, cs_waits.owner = owner_id;
++  }
++  std::chrono::steady_clock::time_point start;
++  uint32_t owner_id = 0;
++};
++
+ void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
+   uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();
+ 
+@@ -405,6 +440,7 @@
+     return;
+   }
+ 
++  const CriticalSectionWatch watch(cs->owning_thread);
+   // Spin loop
+   uint32_t spin_count = cs->header.absolute * 256;
+   while (spin_count--) {

@@ -1,0 +1,9 @@
+[functions]
+0x880518E8 = {}
+0x880530BC = {}
+0x88053234 = {}
+0x88053998 = {}
+0x88058D6C = {}
+
+# memcpy: its byte loop at the end branches back.
+0x88053C70 = { end = 0x880541A0 }

@@ -1,0 +1,137 @@
+diff -ru a/src/system/wait_report.cpp b/src/system/wait_report.cpp
+--- a/src/system/wait_report.cpp	2026-12-26 21:29:54.366475592 +0300
++++ b/src/system/wait_report.cpp	2026-12-26 21:29:54.406726373 +0300
+@@ -32,6 +32,10 @@
+ REXCVAR_DEFINE_INT32(kernel_wait_report_s, 30, "Kernel", "Diagnostic: kernel_wait_report's period in seconds")
+     .range(5, 600);
+ 
++namespace rex::system {
++void ReleaseStartedThreads();  // xthread.cpp
++}  // namespace rex::system
++
+ namespace rex::system::wait_report {
+ 
+ __thread const void* g_export_caller = nullptr;
+@@ -119,6 +123,7 @@
+ }  // namespace
+ 
+ void Begin(Kind kind, XObject* const* objects, uint32_t count, bool alertable, int64_t timeout_ms) {
++  ReleaseStartedThreads();
+   if (!REXCVAR_GET(kernel_wait_report) || !XThread::IsInThread()) return;
+   XThread* thread = XThread::GetCurrentThread();
+   if (!thread) return;
+diff -ru a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+--- a/src/system/xmemory.cpp	2026-12-26 21:29:54.367276374 +0300
++++ b/src/system/xmemory.cpp	2026-12-26 21:29:54.407654780 +0300
+@@ -617,7 +617,8 @@
+         auto* sp_heap = LookupHeap(sp);
+         if (!sp_heap) break;
+         const uint32_t prev = rex::memory::load_and_swap<uint32_t>(TranslateVirtual(sp));
+-        if (prev <= sp || !LookupHeap(prev - 8)) break;
++        // fifa-ps4 (v00.05): one frame, not leftovers of an unused stack: those crashed this report itself.
++        if (prev <= sp || prev - sp > 0x4000 || (prev & 7) || !LookupHeap(prev - 8)) break;
+         const uint32_t saved_lr = rex::memory::load_and_swap<uint32_t>(TranslateVirtual(prev - 8));
+         chain += fmt::format(" {:08X}", saved_lr);
+         sp = prev;
+diff -ru a/src/system/xthread.cpp b/src/system/xthread.cpp
+--- a/src/system/xthread.cpp	2026-12-26 21:29:54.365532146 +0300
++++ b/src/system/xthread.cpp	2026-12-26 21:31:23.056761977 +0300
+@@ -13,6 +13,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstring>
+ #include <mutex>
+ #include <unordered_map>
+@@ -65,6 +66,10 @@
+ 
+ REXCVAR_DEFINE_BOOL(ignore_thread_affinities, REX_IGNORE_THREAD_SETTINGS_DEFAULT, "Kernel",
+                     "Ignores game-specified thread affinities");
++REXCVAR_DEFINE_INT32(kernel_thread_start_hold_ms, 100, "Kernel",
++                     "A thread started by a thread of the game runs when its creator first waits, as on the Xbox 360, "
++                     "or after this many milliseconds; 0 = at once")
++    .range(0, 1000);
+ REXCVAR_DEFINE_INT32(ps4_thread_settings_reapply_s, 5, "Kernel",
+                      "Every this many seconds the threads' priorities and cores are applied again to the running "
+                      "threads (PS4; 0 = never): set before a thread ran, they did not all hold (mp3-ps4 v00.31)")
+@@ -273,6 +278,49 @@
+   }
+ }
+ 
++// fifa-ps4 (v00.05): on the Xbox 360 a new thread stays on the hardware thread of the one that started it, at the same
++// priority, so it runs only when its creator waits (see the note in GetFakeCpuNumber). FIFA Street's launcher counts on
++// that: it starts a thread and stores two objects that the thread uses afterwards. Here the new thread has a core of its
++// own and read them first now and then (v00.04 on a PS4: "read of guest 0x00000004", 3 s after the start). So a thread
++// that a guest thread starts is held until its creator waits or ends, kernel_thread_start_hold_ms at most.
++namespace {
++std::mutex held_starts_mutex;
++std::condition_variable held_starts_changed;
++std::unordered_map<XThread*, XThread*> held_starts;  // new thread -> its creator
++thread_local bool holds_starts = false;              // (the creator's)
++}  // namespace
++
++void ReleaseStartedThreads() {  // called by a thread that is about to wait (wait_report::Begin) or to end
++  if (!holds_starts) return;
++  holds_starts = false;
++  XThread* const self = XThread::GetCurrentThread();
++  {
++    std::lock_guard<std::mutex> lock(held_starts_mutex);
++    for (auto it = held_starts.begin(); it != held_starts.end();) {
++      it = it->second == self ? held_starts.erase(it) : std::next(it);
++    }
++  }
++  held_starts_changed.notify_all();
++}
++
++static void HoldStartedThread(XThread* thread) {  // the creator, before the new thread runs
++  std::lock_guard<std::mutex> lock(held_starts_mutex);
++  held_starts[thread] = XThread::GetCurrentThread();
++  holds_starts = true;
++}
++
++static void WaitForCreator(XThread* thread) {  // the new thread
++  std::unique_lock<std::mutex> lock(held_starts_mutex);
++  if (!held_starts.contains(thread)) return;
++  const int32_t ms = REXCVAR_GET(kernel_thread_start_hold_ms);
++  if (!held_starts_changed.wait_for(lock, std::chrono::milliseconds(ms),
++                                    [thread] { return !held_starts.contains(thread); })) {
++    held_starts.erase(thread);
++    lock.unlock();
++    REXLOG_INFO("[start] thread {:08X} ran after {} ms, its creator did not wait", thread->thread_id(), ms);
++  }
++}
++
+ static uint8_t next_cpu = 0;
+ static uint8_t GetFakeCpuNumber(uint8_t proc_mask) {
+   // NOTE: proc_mask is logical processors, not physical processors or cores.
+@@ -585,7 +633,9 @@
+     SetPriority(priority_);
+     SetActiveCpu(active_cpu());
+ #endif
++    WaitForCreator(this);
+     Execute();
++    ReleaseStartedThreads();
+     running_ = false;
+     current_xthread_tls_ = nullptr;
+ 
+@@ -625,6 +675,11 @@
+ 
+   if ((creation_params_.creation_flags & X_CREATE_SUSPENDED) == 0) {
+     // Start the thread now that we're all setup.
++    // (With a hardware thread of its own from the start it did not wait for its creator on the 360 either.)
++    if (is_guest_thread() && !(creation_params_.creation_flags >> 24) && REXCVAR_GET(kernel_thread_start_hold_ms) > 0 &&
++        current_xthread_tls_ && current_xthread_tls_->is_guest_thread()) {
++      HoldStartedThread(this);
++    }
+     thread_->Resume();
+   }
+ 
+@@ -638,6 +693,7 @@
+   // into pthread_exit(). Otherwise ReleaseHandle() below may delete `this`
+   // while this method is still running.
+   auto self = retain_object(this);
++  ReleaseStartedThreads();
+ 
+   // Mark as terminated before running down APCs.
+   auto kthread = guest_object<X_KTHREAD>();
